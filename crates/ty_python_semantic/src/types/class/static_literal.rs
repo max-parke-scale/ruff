@@ -2082,7 +2082,7 @@ impl<'db> StaticClassLiteral<'db> {
             }
 
             let fields = self.fields(db, specialization, field_policy);
-            let validated_fields = LazyCell::new(|| {
+            let validator_inputs = LazyCell::new(|| {
                 let names = fields
                     .iter()
                     .filter(|(_, field)| {
@@ -2090,7 +2090,7 @@ impl<'db> StaticClassLiteral<'db> {
                     })
                     .map(|(name, _)| name.clone())
                     .collect();
-                pydantic::fields_with_raw_input_validators(db, self, names)
+                pydantic::raw_field_validator_inputs(db, self, names)
             });
             for (field_name, field) in fields {
                 let (init, mut default_ty, kw_only, alias, input_ty, strict) = match &field.kind {
@@ -2206,7 +2206,7 @@ impl<'db> StaticClassLiteral<'db> {
                     field_ty = pydantic::constructor_parameter_type(
                         db,
                         self,
-                        &validated_fields,
+                        &validator_inputs,
                         field_name,
                         field_ty,
                         strict,

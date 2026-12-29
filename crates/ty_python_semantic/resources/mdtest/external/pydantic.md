@@ -554,8 +554,8 @@ Parent(child={"value": 1}, children=[Stranger(value=2)])  # error: [invalid-argu
 Parent(child={"value": 1}, children=[2])  # error: [invalid-argument-type]
 ```
 
-"before" and "plain" field validators can accept input of a different type, so for now, we widen the
-input types of affected fields to `Any`:
+"before" and "plain" field validators can accept input of a different type. We use `Any`
+when the value parameter is annotated as `object`:
 
 ```py
 from pydantic import field_validator
@@ -1043,6 +1043,87 @@ class LaxFieldInStrictModel(BaseModel):
 LaxFieldInStrictModel(strict_int=1, lax_int=1)
 LaxFieldInStrictModel(strict_int=1, lax_int="1")
 LaxFieldInStrictModel(strict_int="1", lax_int=1)  # error: [invalid-argument-type]
+```
+
+## Explicit Python input annotations on field validators
+
+A field validator's Python parameter annotation can describe input that the JSON Schema
+cannot represent. The validated attribute still has the model field's type.
+
+```py
+from pydantic import BaseModel, field_validator
+
+class Column(BaseModel):
+    name: str
+
+class ColumnReference:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+class Query(BaseModel):
+    column: Column
+
+    @field_validator("column", mode="before", json_schema_input_type=str)
+    @classmethod
+    def expand_column(cls, value: str | Column | ColumnReference) -> Column:
+        if isinstance(value, Column):
+            return value
+        return Column(name=value if isinstance(value, str) else value.name)
+
+query = Query(column="title")
+Query(column=Column(name="title"))
+Query(column=ColumnReference("title"))
+Query(column=object())  # error: [invalid-argument-type]
+reveal_type(query.column)  # revealed: Column
+```
+
+## Field validators that run after other input transformations
+
+A model validator can change raw field input before a field validator sees it.
+A wrapping field validator can do the same before invoking the inner validator.
+
+```py
+from typing import Any
+
+from pydantic import BaseModel, ValidatorFunctionWrapHandler, field_validator, model_validator
+
+class CountReference:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+class CountModel(BaseModel):
+    count: int
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def parse_count(cls, value: str) -> int:
+        return int(value)
+
+class WithModelValidator(CountModel):
+    @model_validator(mode="before")
+    @classmethod
+    def expand_count(cls, data: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(data["count"], CountReference):
+            return {"count": data["count"].text}
+        return data
+
+class WithWrapValidator(CountModel):
+    @field_validator("count", mode="wrap")
+    @classmethod
+    def expand_count(cls, value: CountReference, handler: ValidatorFunctionWrapHandler) -> Any:
+        return handler(value.text)
+
+fields = ["count"]
+
+class WithDynamicTarget(CountModel):
+    @field_validator(*fields, mode="before")
+    @classmethod
+    def expand_count(cls, value: CountReference) -> str:
+        return value.text
+
+WithModelValidator(count=CountReference("1"))
+WithWrapValidator(count=CountReference("1"))
+WithDynamicTarget(count=CountReference("1"))
 ```
 
 ## `validate_by_name`, `validate_by_alias`

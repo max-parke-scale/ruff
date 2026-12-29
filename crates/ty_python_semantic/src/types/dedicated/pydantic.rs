@@ -2,7 +2,7 @@ use crate::ProgramEnvironment;
 use ruff_db::parsed::{parsed_module, parsed_string_annotation};
 use ruff_db::source::source_text;
 use ruff_python_ast::{ArgOrKeyword, Arguments, Expr, ExprCall, ExprDict, Keyword, name::Name};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::{
     definition::{Definition, DefinitionKind},
@@ -20,8 +20,10 @@ use crate::types::class::{CodeGeneratorKind, FieldKind};
 use crate::types::context::InferContext;
 use crate::types::definition_resolution::{ImportAliasResolution, definitions_for_name};
 use crate::types::diagnostic::PYDANTIC_DISCARDED_EXTRA_ARGUMENT;
+use crate::types::function::FunctionDecorators;
 use crate::types::infer::{
-    function_known_decorators, infer_complete_scope_types, infer_definition_types,
+    function_known_decorator_flags, function_known_decorators, infer_complete_scope_types,
+    infer_definition_types,
 };
 use crate::types::known_instance::FieldInstance;
 use crate::types::member::class_member;
@@ -1029,13 +1031,13 @@ fn class_keyword_config(db: &dyn Db, class: StaticClassLiteral<'_>) -> ModelConf
 pub(in crate::types) fn constructor_parameter_type<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
-    validated_fields: &FxHashSet<Name>,
+    validator_inputs: &FxHashMap<Name, Type<'db>>,
     field_name: &Name,
     field_type: Type<'db>,
     strict: bool,
 ) -> Type<'db> {
-    if validated_fields.contains(field_name) || validated_fields.contains("*") {
-        return Type::any();
+    if let Some(input) = validator_inputs.get(field_name) {
+        return *input;
     }
 
     if strict {
@@ -1049,24 +1051,25 @@ pub(in crate::types) fn constructor_parameter_type<'db>(
     lax_input_type(db, &env, field_type)
 }
 
-/// Return the names targeted by field validators that receive raw input, including `"*"`
-/// if a validator applies to every field.
-///
-/// A before validator can transform arbitrary values before Pydantic validates them against the
-/// declared field type, while a plain validator bypasses that validation entirely. We therefore
-/// cannot derive a useful input type from the field annotation alone.
-///
-/// Keying the query by field names rather than field types lets specializations share the
-/// same scan. Keep only names in the model: an inherited validator can target fields that
-/// are absent from many of its subclasses.
+#[derive(Clone, Copy)]
+enum RawFieldValidator<'db> {
+    BeforeOrPlain(Option<Type<'db>>),
+    Wrap,
+}
+
+/// Return the Python input types for fields with a before or plain validator.
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-pub(in crate::types) fn fields_with_raw_input_validators<'db>(
+pub(in crate::types) fn raw_field_validator_inputs<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
     field_names: Box<[Name]>,
-) -> FxHashSet<Name> {
-    let mut remaining: FxHashSet<_> = field_names.into_iter().collect();
-    let mut fields = FxHashSet::default();
+) -> FxHashMap<Name, Type<'db>> {
+    if field_names.is_empty() {
+        return FxHashMap::default();
+    }
+    let field_names: FxHashSet<_> = field_names.into_iter().collect();
+    let mut fields = FxHashMap::default();
+    let mut has_unresolved_preprocessor = false;
 
     // Pydantic inherits validators unless a subclass defines a symbol with the same method name.
     let mut shadowed_symbols = FxHashSet::default();
@@ -1093,49 +1096,77 @@ pub(in crate::types) fn fields_with_raw_input_validators<'db>(
                 let Some(definition) = declaration.declaration.definition() else {
                     continue;
                 };
-                let targets = raw_input_validator_targets(db, definition, &remaining);
-                if !targets.is_empty()
-                    && !constraints
-                        .evaluate(db, predicates, declaration.reachability_constraint)
-                        .is_always_false()
-                {
-                    for target in targets {
-                        if target == "*" {
-                            return FxHashSet::from_iter([Name::new("*")]);
+                let (unresolved_preprocessor, targets) =
+                    raw_input_validator_targets(db, definition, &field_names);
+                if !unresolved_preprocessor && targets.is_empty() {
+                    continue;
+                }
+                let reachability =
+                    constraints.evaluate(db, predicates, declaration.reachability_constraint);
+                if reachability.is_always_false() {
+                    continue;
+                }
+
+                has_unresolved_preprocessor |= unresolved_preprocessor;
+                for (name, validator) in targets {
+                    let validator = match validator {
+                        RawFieldValidator::BeforeOrPlain(_) if !reachability.is_always_true() => {
+                            RawFieldValidator::BeforeOrPlain(None)
                         }
-                        if let Some(name) = remaining.take(target) {
-                            fields.insert(name);
-                        }
-                    }
-                    if remaining.is_empty() {
-                        return fields;
-                    }
+                        validator => validator,
+                    };
+                    // Another validator may transform the value first.
+                    fields
+                        .entry(name)
+                        .and_modify(|existing| {
+                            if !matches!(
+                                (*existing, validator),
+                                (RawFieldValidator::Wrap, RawFieldValidator::Wrap)
+                            ) {
+                                *existing = RawFieldValidator::BeforeOrPlain(None);
+                            }
+                        })
+                        .or_insert(validator);
                 }
             }
         }
     }
 
     fields
+        .into_iter()
+        .filter_map(|(name, validator)| match validator {
+            RawFieldValidator::BeforeOrPlain(ty) => Some((
+                name,
+                if has_unresolved_preprocessor {
+                    Type::any()
+                } else {
+                    ty.unwrap_or_else(Type::any)
+                },
+            )),
+            RawFieldValidator::Wrap => None,
+        })
+        .collect()
 }
 
-/// Collect targets of a method's `before` and `plain` validators that can still widen a field.
+/// Identify raw field inputs and detect preprocessors whose effect cannot be resolved.
 fn raw_input_validator_targets<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
-    remaining: &FxHashSet<Name>,
-) -> Vec<&'db str> {
+    field_names: &FxHashSet<Name>,
+) -> (bool, Vec<(Name, RawFieldValidator<'db>)>) {
     let DefinitionKind::Function(function) = definition.kind(db) else {
-        return Vec::new();
+        return (false, Vec::new());
     };
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let function_node = function.node(&module);
     if function_node.decorator_list.is_empty() {
-        return Vec::new();
+        return (false, Vec::new());
     }
     let decorators = function_known_decorators(db, definition);
 
+    let mut unresolved_preprocessor = false;
     let mut fields = Vec::new();
-    for decorator in &function_node.decorator_list {
+    for (index, decorator) in function_node.decorator_list.iter().enumerate() {
         let Some(call) = decorator.expression.as_call_expr() else {
             continue;
         };
@@ -1143,30 +1174,76 @@ fn raw_input_validator_targets<'db>(
         else {
             continue;
         };
+
+        let mode_keyword = call.arguments.find_keyword("mode");
+        let mode = mode_keyword
+            .and_then(|mode| decorators.expression_type(&mode.value))
+            .and_then(Type::as_string_literal)
+            .map(|mode| mode.value(db));
+        if function.is_known(db, KnownFunction::PydanticModelValidator) {
+            unresolved_preprocessor |= mode != Some("after");
+            continue;
+        }
         if !function.is_known(db, KnownFunction::PydanticFieldValidator) {
             continue;
         }
 
-        let Some(mode) = call.arguments.find_keyword("mode") else {
-            continue;
+        let validator = match mode {
+            Some("before" | "plain") => {
+                let input = (index == 0
+                    && function_node.decorator_list.len() == 2
+                    && function_known_decorator_flags(db, definition)
+                        == FunctionDecorators::CLASSMETHOD)
+                    .then(|| explicit_classmethod_input(db, definition))
+                    .flatten();
+                RawFieldValidator::BeforeOrPlain(input)
+            }
+            Some("wrap") => RawFieldValidator::Wrap,
+            None => {
+                unresolved_preprocessor |= mode_keyword.is_some()
+                    || call
+                        .arguments
+                        .keywords
+                        .iter()
+                        .any(|keyword| keyword.arg.is_none());
+                continue;
+            }
+            _ => continue,
         };
-        if decorators
-            .expression_type(&mode.value)
-            .and_then(Type::as_string_literal)
-            .is_none_or(|mode| !matches!(mode.value(db), "before" | "plain"))
-        {
-            continue;
-        }
 
-        fields.extend(call.arguments.args.iter().filter_map(|field| {
-            let name = decorators
-                .expression_type(field)?
-                .as_string_literal()?
-                .value(db);
-            (name == "*" || remaining.contains(name)).then_some(name)
-        }));
+        for field in &call.arguments.args {
+            let Some(name) = decorators
+                .expression_type(field)
+                .and_then(Type::as_string_literal)
+                .map(|name| name.value(db))
+            else {
+                unresolved_preprocessor = true;
+                continue;
+            };
+            if name == "*" {
+                let validator = match validator {
+                    RawFieldValidator::BeforeOrPlain(_) => RawFieldValidator::BeforeOrPlain(None),
+                    RawFieldValidator::Wrap => RawFieldValidator::Wrap,
+                };
+                fields.extend(field_names.iter().cloned().map(|name| (name, validator)));
+            } else if let Some(name) = field_names.get(name) {
+                fields.push((name.clone(), validator));
+            }
+        }
     }
-    fields
+    (unresolved_preprocessor, fields)
+}
+
+/// Get the declared Python value type from an explicitly declared class method.
+fn explicit_classmethod_input<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<Type<'db>> {
+    let function = infer_definition_types(db, definition).function_type(definition)?;
+    let signature = function.last_definition_signature(db);
+    let input = signature.parameters().get_positional(1)?.annotated_type();
+    let env = ProgramEnvironment::from_scope(definition.scope(db));
+    (!input.is_dynamic() && !input.is_object() && !input.has_typevar(db, &env)).then_some(input)
 }
 
 /// Return the documented Python input type accepted by Pydantic for `field_type` in lax mode.
