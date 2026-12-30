@@ -2674,6 +2674,12 @@ pub enum KnownFunction {
     /// `pydantic.functional_validators.model_validator`
     #[strum(serialize = "model_validator")]
     PydanticModelValidator,
+    /// `pydantic.deprecated.class_validators.validator`
+    #[strum(serialize = "validator")]
+    PydanticLegacyValidator,
+    /// `pydantic.deprecated.class_validators.root_validator`
+    #[strum(serialize = "root_validator")]
+    PydanticLegacyRootValidator,
 
     /// `_pytest.fixtures.fixture` and `pytest_asyncio.plugin.fixture`
     #[strum(serialize = "fixture")]
@@ -2808,6 +2814,9 @@ impl KnownFunction {
             Self::PydanticFieldValidator | Self::PydanticModelValidator => {
                 matches!(module, KnownModule::PydanticFunctionalValidators)
             }
+            Self::PydanticLegacyValidator | Self::PydanticLegacyRootValidator => {
+                matches!(module, KnownModule::PydanticDeprecatedClassValidators)
+            }
             Self::PytestFixture => {
                 matches!(
                     module,
@@ -2909,6 +2918,10 @@ pub(crate) mod tests {
                 KnownFunction::PydanticField => KnownModule::PydanticFields,
                 KnownFunction::PydanticFieldValidator | KnownFunction::PydanticModelValidator => {
                     KnownModule::PydanticFunctionalValidators
+                }
+                KnownFunction::PydanticLegacyValidator
+                | KnownFunction::PydanticLegacyRootValidator => {
+                    KnownModule::PydanticDeprecatedClassValidators
                 }
                 KnownFunction::PytestFixture | KnownFunction::PytestYieldFixture => {
                     KnownModule::PytestFixtures

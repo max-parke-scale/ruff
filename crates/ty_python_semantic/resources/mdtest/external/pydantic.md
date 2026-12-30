@@ -554,8 +554,8 @@ Parent(child={"value": 1}, children=[Stranger(value=2)])  # error: [invalid-argu
 Parent(child={"value": 1}, children=[2])  # error: [invalid-argument-type]
 ```
 
-"before" and "plain" field validators can accept input of a different type. We use `Any`
-when the value parameter is annotated as `object`:
+"before" and "plain" field validators can accept input of a different type. We use `Any` when the
+value parameter is annotated as `object`:
 
 ```py
 from pydantic import field_validator
@@ -1047,8 +1047,8 @@ LaxFieldInStrictModel(strict_int="1", lax_int=1)  # error: [invalid-argument-typ
 
 ## Explicit Python input annotations on field validators
 
-A field validator's Python parameter annotation can describe input that the JSON Schema
-cannot represent. The validated attribute still has the model field's type.
+A field validator's Python parameter annotation can describe input that the JSON Schema cannot
+represent. The validated attribute still has the model field's type.
 
 ```py
 from pydantic import BaseModel, field_validator
@@ -1077,10 +1077,28 @@ Query(column=object())  # error: [invalid-argument-type]
 reveal_type(query.column)  # revealed: Column
 ```
 
+A plain validator can accept a different type even when strict mode is enabled. An alias changes the
+keyword used at the call site.
+
+```py
+from pydantic import Field
+
+class Record(BaseModel, strict=True):
+    count: int = Field(alias="size")
+
+    @field_validator("count", mode="plain")
+    @classmethod
+    def parse_count(cls, value: str) -> int:
+        return int(value.strip())
+
+Record(size="42")
+Record(size=42)  # error: [invalid-argument-type]
+```
+
 ## Field validators that run after other input transformations
 
-A model validator can change raw field input before a field validator sees it.
-A wrapping field validator can do the same before invoking the inner validator.
+A model validator can change raw field input before a field validator sees it. A wrapping field
+validator can do the same before invoking the inner validator.
 
 ```py
 from typing import Any
@@ -1099,13 +1117,16 @@ class CountModel(BaseModel):
     def parse_count(cls, value: str) -> int:
         return int(value)
 
-class WithModelValidator(CountModel):
+class CountMixin:
     @model_validator(mode="before")
     @classmethod
     def expand_count(cls, data: dict[str, Any]) -> dict[str, Any]:
         if isinstance(data["count"], CountReference):
             return {"count": data["count"].text}
         return data
+
+class WithModelValidator(CountModel, CountMixin):
+    pass
 
 class WithWrapValidator(CountModel):
     @field_validator("count", mode="wrap")
@@ -1121,9 +1142,30 @@ class WithDynamicTarget(CountModel):
     def expand_count(cls, value: CountReference) -> str:
         return value.text
 
+CountModel(count=CountReference("1"))  # error: [invalid-argument-type]
 WithModelValidator(count=CountReference("1"))
 WithWrapValidator(count=CountReference("1"))
 WithDynamicTarget(count=CountReference("1"))
+```
+
+Pydantic also runs legacy pre-validators before the field validator.
+
+```py
+from pydantic import root_validator  # error: [deprecated]
+from pydantic import validator  # error: [deprecated]
+
+class WithLegacyFieldValidator(CountModel):
+    @validator("count", pre=True)  # error: [deprecated]
+    def expand_count(cls, value: CountReference) -> str:
+        return value.text
+
+class WithLegacyRootValidator(CountModel):
+    @root_validator(pre=True)  # error: [deprecated]
+    def expand_count(cls, data: dict[str, Any]) -> dict[str, Any]:
+        return {"count": data["count"].text}
+
+WithLegacyFieldValidator(count=CountReference("1"))
+WithLegacyRootValidator(count=CountReference("1"))
 ```
 
 ## `validate_by_name`, `validate_by_alias`

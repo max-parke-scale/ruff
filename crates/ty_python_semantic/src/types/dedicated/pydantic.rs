@@ -1053,8 +1053,8 @@ pub(in crate::types) fn constructor_parameter_type<'db>(
 
 #[derive(Clone, Copy)]
 enum RawFieldValidator<'db> {
-    BeforeOrPlain(Option<Type<'db>>),
-    Wrap,
+    BeforeOrPlain(Option<Definition<'db>>),
+    OtherPreprocessor,
 }
 
 /// Return the Python input types for fields with a before or plain validator.
@@ -1075,8 +1075,12 @@ pub(in crate::types) fn raw_field_validator_inputs<'db>(
     let mut shadowed_symbols = FxHashSet::default();
 
     for base in class.iter_mro(db, None).filter_map(ClassBase::into_class) {
-        if base.is_known(db, KnownClass::PydanticBaseModel) {
-            break;
+        // Pydantic also collects validators from mixins after BaseModel in the MRO.
+        if matches!(
+            base.known(db),
+            Some(KnownClass::PydanticBaseModel | KnownClass::Object)
+        ) {
+            continue;
         }
         let Some(base) = base.static_class_literal(db) else {
             continue;
@@ -1121,7 +1125,10 @@ pub(in crate::types) fn raw_field_validator_inputs<'db>(
                         .and_modify(|existing| {
                             if !matches!(
                                 (*existing, validator),
-                                (RawFieldValidator::Wrap, RawFieldValidator::Wrap)
+                                (
+                                    RawFieldValidator::OtherPreprocessor,
+                                    RawFieldValidator::OtherPreprocessor
+                                )
                             ) {
                                 *existing = RawFieldValidator::BeforeOrPlain(None);
                             }
@@ -1135,15 +1142,14 @@ pub(in crate::types) fn raw_field_validator_inputs<'db>(
     fields
         .into_iter()
         .filter_map(|(name, validator)| match validator {
-            RawFieldValidator::BeforeOrPlain(ty) => Some((
-                name,
-                if has_unresolved_preprocessor {
-                    Type::any()
-                } else {
-                    ty.unwrap_or_else(Type::any)
-                },
-            )),
-            RawFieldValidator::Wrap => None,
+            RawFieldValidator::BeforeOrPlain(definition) => {
+                let input = definition
+                    .filter(|_| !has_unresolved_preprocessor)
+                    .and_then(|definition| explicit_classmethod_input(db, definition))
+                    .unwrap_or_else(Type::any);
+                Some((name, input))
+            }
+            RawFieldValidator::OtherPreprocessor => None,
         })
         .collect()
 }
@@ -1175,39 +1181,51 @@ fn raw_input_validator_targets<'db>(
             continue;
         };
 
+        let has_kwargs = || {
+            call.arguments
+                .keywords
+                .iter()
+                .any(|keyword| keyword.arg.is_none())
+        };
         let mode_keyword = call.arguments.find_keyword("mode");
         let mode = mode_keyword
             .and_then(|mode| decorators.expression_type(&mode.value))
             .and_then(Type::as_string_literal)
             .map(|mode| mode.value(db));
-        if function.is_known(db, KnownFunction::PydanticModelValidator) {
-            unresolved_preprocessor |= mode != Some("after");
-            continue;
-        }
-        if !function.is_known(db, KnownFunction::PydanticFieldValidator) {
-            continue;
-        }
-
-        let validator = match mode {
-            Some("before" | "plain") => {
-                let input = (index == 0
-                    && function_node.decorator_list.len() == 2
-                    && function_known_decorator_flags(db, definition)
-                        == FunctionDecorators::CLASSMETHOD)
-                    .then(|| explicit_classmethod_input(db, definition))
-                    .flatten();
-                RawFieldValidator::BeforeOrPlain(input)
-            }
-            Some("wrap") => RawFieldValidator::Wrap,
-            None => {
-                unresolved_preprocessor |= mode_keyword.is_some()
-                    || call
-                        .arguments
-                        .keywords
-                        .iter()
-                        .any(|keyword| keyword.arg.is_none());
+        let validator = match function.known(db) {
+            Some(KnownFunction::PydanticModelValidator) => {
+                unresolved_preprocessor |= mode != Some("after");
                 continue;
             }
+            Some(
+                KnownFunction::PydanticLegacyRootValidator | KnownFunction::PydanticLegacyValidator,
+            ) => {
+                let pre = call.arguments.find_keyword("pre");
+                if !pre.map_or_else(has_kwargs, |pre| {
+                    decorators.expression_type(&pre.value) != Some(Type::bool_literal(false))
+                }) {
+                    continue;
+                }
+                if function.is_known(db, KnownFunction::PydanticLegacyRootValidator) {
+                    unresolved_preprocessor = true;
+                    continue;
+                }
+                RawFieldValidator::OtherPreprocessor
+            }
+            Some(KnownFunction::PydanticFieldValidator) => match mode {
+                Some("before" | "plain") => {
+                    let explicit = index == 0
+                        && function_node.decorator_list.len() == 2
+                        && function_known_decorator_flags(db, definition)
+                            == FunctionDecorators::CLASSMETHOD;
+                    RawFieldValidator::BeforeOrPlain(explicit.then_some(definition))
+                }
+                Some("wrap") => RawFieldValidator::OtherPreprocessor,
+                None if mode_keyword.is_some() || has_kwargs() => {
+                    RawFieldValidator::OtherPreprocessor
+                }
+                _ => continue,
+            },
             _ => continue,
         };
 
@@ -1223,7 +1241,7 @@ fn raw_input_validator_targets<'db>(
             if name == "*" {
                 let validator = match validator {
                     RawFieldValidator::BeforeOrPlain(_) => RawFieldValidator::BeforeOrPlain(None),
-                    RawFieldValidator::Wrap => RawFieldValidator::Wrap,
+                    RawFieldValidator::OtherPreprocessor => RawFieldValidator::OtherPreprocessor,
                 };
                 fields.extend(field_names.iter().cloned().map(|name| (name, validator)));
             } else if let Some(name) = field_names.get(name) {
