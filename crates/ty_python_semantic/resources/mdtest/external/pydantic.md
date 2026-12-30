@@ -1168,6 +1168,118 @@ WithLegacyFieldValidator(count=CountReference("1"))
 WithLegacyRootValidator(count=CountReference("1"))
 ```
 
+A validator can be assigned to a class attribute. Several methods can also reuse the same decorator.
+
+```py
+def stringify(value: int) -> str:
+    return str(value)
+
+def stringify_count(data: Any) -> Any:
+    return {"count": str(data["count"])}
+
+class AssignedField(CountModel):
+    _convert = field_validator("count", mode="before")(stringify)
+
+class AssignedModel(CountModel):
+    _convert = model_validator(mode="before")(stringify_count)
+
+convert_count = field_validator("count", mode="before")
+
+class ReusedDecorator(CountModel):
+    @convert_count
+    @classmethod
+    def convert(cls, value: int) -> str:
+        return str(value)
+
+AssignedField(count=1)
+AssignedModel(count=1)
+ReusedDecorator(count=1)
+```
+
+A subclass inherits a validator's registration when it overrides the method without decorating it.
+An unreachable override leaves the inherited method in place.
+
+```py
+class StringifyCount(CountModel):
+    @field_validator("count", mode="before")
+    @classmethod
+    def convert(cls, value: int) -> str:
+        return str(value)
+
+class Override(StringifyCount):
+    @classmethod
+    def convert(cls, value: int) -> str:
+        return str(value + 1)
+
+class UnreachableOverride(StringifyCount):
+    if False:
+        @field_validator("count", mode="before")
+        @classmethod
+        def convert(cls, value: int) -> str:
+            return str(value + 1)
+
+Override(count=1)
+UnreachableOverride(count=1)
+```
+
+A custom initializer can convert keyword arguments before passing them to Pydantic.
+
+```py
+class ConvertInput(BaseModel):
+    def __init__(self, **data: Any) -> None:
+        data["count"] = str(data["count"])
+        super().__init__(**data)
+
+class CountWithInit(ConvertInput, CountModel):
+    pass
+
+CountWithInit(count=1)
+```
+
+## Type variables in validator input aliases
+
+A validator's type variable can occur inside an alias. We keep the constructor input permissive when
+that variable belongs to the validator or a generic base. A concrete alias still constrains the
+constructor argument.
+
+```py
+from pydantic import BaseModel, field_validator
+
+type Inputs[T] = list[T]
+
+class Size(BaseModel):
+    size: int
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def length[T](cls, value: Inputs[T]) -> int:
+        return len(value)
+
+class First[T](BaseModel):
+    item: T
+
+    @field_validator("item", mode="before")
+    @classmethod
+    def first(cls, value: Inputs[T]) -> T:
+        return value[0]
+
+class FirstInt(First[int]):
+    pass
+
+class Total(BaseModel):
+    total: int
+
+    @field_validator("total", mode="before")
+    @classmethod
+    def total_items(cls, value: Inputs[int]) -> int:
+        return sum(value)
+
+Size(size=[1])
+FirstInt(item=[1])
+Total(total=[1])
+Total(total="1")  # error: [invalid-argument-type]
+```
+
 ## `validate_by_name`, `validate_by_alias`
 
 By default, Pydantic only allows a field to be initialized by its alias name, not by its field name:
