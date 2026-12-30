@@ -3,27 +3,26 @@ use ruff_db::parsed::{parsed_module, parsed_string_annotation};
 use ruff_db::source::source_text;
 use ruff_python_ast::{ArgOrKeyword, Arguments, Expr, ExprCall, ExprDict, Keyword, name::Name};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{KnownModule, file_to_module};
+use ty_module_resolver::{KnownModule, file_to_module, resolve_module_for_import_from};
 use ty_python_core::{
+    ProgramFile,
     definition::{Definition, DefinitionKind},
     place::PlaceExpr,
-    place_table,
+    place_table, receiver_attribute_places,
     scope::ScopeId,
     semantic_index, use_def_map,
 };
 
 use crate::Db;
 use crate::diagnostic::format_enumeration;
-use crate::place::definitions::DefinitionResolution;
+use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::place::{DefinedPlace, Definedness, Place, Provenance, known_module_symbol};
 use crate::place_load::{PlaceLoadMode, PlaceLoadResolver};
 use crate::reachability::ReachabilityConstraintsExtension;
 use crate::types::call::Bindings;
 use crate::types::class::{CodeGeneratorKind, FieldKind};
 use crate::types::context::InferContext;
-use crate::types::definition_resolution::{
-    ImportAliasResolution, definitions_for_attribute, definitions_for_name, resolve_definition,
-};
+use crate::types::definition_resolution::{ImportAliasResolution, definitions_for_name};
 use crate::types::diagnostic::PYDANTIC_DISCARDED_EXTRA_ARGUMENT;
 use crate::types::function::FunctionDecorators;
 use crate::types::infer::{
@@ -1064,7 +1063,11 @@ enum RawFieldValidator<'db> {
 }
 
 /// Return the Python input types for fields with a before or plain validator.
-#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, _, _, _, _| FxHashMap::default(),
+    heap_size=ruff_memory_usage::heap_size
+)]
 pub(in crate::types) fn raw_field_validator_inputs<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
@@ -1217,6 +1220,14 @@ fn validator_registrations<'db>(
         }
         let kind = origin.kind(db);
         let function = match kind {
+            DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => {
+                if let Some(imported) = imported_validator_bindings(db, origin) {
+                    let aliases = imported.definitions();
+                    unambiguous &= aliases.len() <= 1;
+                    pending.extend(aliases.iter().map(|&alias| (alias, source)));
+                }
+                continue;
+            }
             DefinitionKind::Function(function)
                 if source == ValidatorSource::Applied && function.has_decorators() =>
             {
@@ -1276,6 +1287,30 @@ fn validator_registrations<'db>(
     (registrations, definite)
 }
 
+fn imported_validator_bindings<'db>(
+    db: &'db dyn Db,
+    origin: Definition<'db>,
+) -> Option<DefinitionResolution<'db>> {
+    let module = parsed_module(db, origin.python_file(db)).load(db);
+    let (import, name) = match origin.kind(db) {
+        DefinitionKind::ImportFrom(import) => {
+            (import.import(&module), import.alias(&module).name.id())
+        }
+        DefinitionKind::StarImport(import) => {
+            let table = place_table(db, origin.scope(db));
+            (
+                import.import(&module),
+                table.symbol(origin.place(db).as_symbol()?).name(),
+            )
+        }
+        _ => return None,
+    };
+    let file = origin.program_file(db);
+    let imported = resolve_module_for_import_from(db, file.as_importing_file(db), import)?;
+    let target = ProgramFile::new(db, imported.file(db)?, file.program(db));
+    definitions_for_module_global(db, target, name)
+}
+
 fn validator_aliases<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
@@ -1283,21 +1318,20 @@ fn validator_aliases<'db>(
     source: ValidatorSource<'db>,
     expression_type: impl Fn(&Expr) -> Option<Type<'db>>,
 ) -> Vec<Definition<'db>> {
-    let (name, receiver) = match expr {
-        Expr::Name(name) => (&name.id, None),
+    let attribute = match expr {
+        Expr::Name(_) => None,
         Expr::Attribute(attr) => {
             let Some(receiver) = expression_type(&attr.value) else {
                 return Vec::new();
             };
-            // Reading an applied validator through its class unwraps the descriptor.
-            if source == ValidatorSource::Applied && !matches!(receiver, Type::ModuleLiteral(_)) {
+            // Reading an applied validator through a class unwraps the descriptor.
+            if source == ValidatorSource::Applied && receiver.to_class_type(db).is_some() {
                 return Vec::new();
             }
-            (&attr.attr.id, Some(receiver))
+            Some((&attr.attr.id, receiver))
         }
         _ => return Vec::new(),
     };
-
     let scope = definition.scope(db);
     let env = ProgramEnvironment::from_scope(scope);
     let index = semantic_index(db, definition.program_file(db));
@@ -1314,45 +1348,65 @@ fn validator_aliases<'db>(
             PlaceLoadMode::AtExpression(expr.into()),
             None,
         );
-        let resolution = DefinitionResolution::from_resolver(db, resolver);
+        let (resolution, place) = DefinitionResolution::from_resolver_with_place(db, resolver);
         bindings.extend_from_slice(resolution.definitions());
-    }
-
-    let mut exported = Vec::new();
-    if bindings.is_empty()
-        && let Some(receiver) = receiver
-    {
-        exported = definitions_for_attribute(db, &env, receiver, name);
-    }
-    bindings.retain(|&binding| {
-        if binding.kind(db).is_import() {
-            exported.extend(resolve_definition(
-                db,
-                &env,
-                binding,
-                Some(name),
-                ImportAliasResolution::ResolveAliases,
-            ));
-            false
-        } else {
-            true
+        if place.is_definitely_bound() {
+            return bindings;
         }
-    });
+    }
 
-    // Navigation also returns earlier assignments. Only the exported bindings supply a value.
-    bindings.extend(
-        exported
-            .into_iter()
-            .filter_map(|resolved| resolved.definition())
-            .filter(|binding| {
-                DefinitionResolution::from_bindings(
+    let Some((name, receiver)) = attribute else {
+        return bindings;
+    };
+    if let Type::ModuleLiteral(module) = receiver {
+        if let Some(file) = module.module(db).file(db)
+            && let Some(global) =
+                definitions_for_module_global(db, ProgramFile::new(db, file, env.program(db)), name)
+        {
+            bindings.extend_from_slice(global.definitions());
+        }
+        return bindings;
+    }
+
+    let Some(class) = (match receiver {
+        Type::NominalInstance(instance) => Some(instance.class(db, &env)),
+        _ => receiver.to_class_type(db),
+    }) else {
+        return bindings;
+    };
+    for base in class
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.static_class_literal(db))
+    {
+        let scope = base.body_scope(db);
+        if matches!(receiver, Type::NominalInstance(_)) {
+            for (method, member) in receiver_attribute_places(db, scope, name) {
+                let method = method.to_scope_id(db, scope.program_file(db));
+                let assignments = DefinitionResolution::from_bindings(
                     db,
-                    use_def_map(db, binding.scope(db)).end_of_scope_bindings(binding.place(db)),
-                )
-                .definitions()
-                .contains(binding)
-            }),
-    );
+                    use_def_map(db, method).end_of_scope_bindings(member.into()),
+                );
+                bindings.extend_from_slice(assignments.definitions());
+            }
+        }
+        if matches!(source, ValidatorSource::Decorator(_))
+            && let Some(symbol) = place_table(db, scope).symbol_id(name)
+        {
+            let declared = DefinitionResolution::from_bindings(
+                db,
+                use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+            );
+            bindings.extend_from_slice(declared.definitions());
+            if class_member(db, scope, name)
+                .inner
+                .place
+                .is_definitely_bound()
+            {
+                break;
+            }
+        }
+    }
     bindings
 }
 

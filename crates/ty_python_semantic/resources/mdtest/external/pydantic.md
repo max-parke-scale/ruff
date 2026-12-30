@@ -1360,6 +1360,113 @@ Nodes(count=[1, [2]])
 Nodes(count=object())  # error: [invalid-argument-type]
 ```
 
+## Imported defaults and validator discovery
+
+A module-level call can need the constructor while ty is still checking the module that supplies a
+field default. Both imports resolve, even though the call comes before the assignment to `LIMIT`.
+
+`/src/models.py`:
+
+```py
+from pydantic import BaseModel
+from consts import LIMIT
+
+class M(BaseModel):
+    n: int = LIMIT
+```
+
+`/src/consts.py`:
+
+```py
+from models import M
+
+M(n=1)
+LIMIT = 10
+```
+
+## Missing imports in a model body
+
+```py
+from pydantic import BaseModel
+from nowhere import LIMIT  # error: [import-not-found]
+
+class Model(BaseModel):
+    n: int = LIMIT
+    _limit = LIMIT
+
+    @LIMIT  # error: [dynamic-function-decorator-return]
+    def method(self) -> None: ...
+
+Model(n=1)
+Model(n=object())  # error: [invalid-argument-type]
+```
+
+## Rebinding an imported decorator
+
+Only the last binding of `parse` supplies the decorator, even if the earlier import is still
+available under its original name.
+
+`/src/helpers.py`:
+
+```py
+from pydantic import field_validator
+
+choose = field_validator("b", mode="before")
+```
+
+`/src/main.py`:
+
+```py
+from pydantic import BaseModel, field_validator
+
+class Factory:
+    from helpers import choose as parse
+
+    parse = field_validator("a", mode="before")
+
+class Pair(BaseModel, strict=True):
+    a: int
+    b: int
+
+    @Factory.parse
+    @classmethod
+    def convert(cls, value: str) -> int:
+        return int(value.strip())
+
+Pair(a="1", b=2)
+Pair(a="1", b="2")  # error: [invalid-argument-type]
+Pair(a=object(), b=2)  # error: [invalid-argument-type]
+```
+
+## Conditional assignments to a decorator
+
+When the assignment is skipped, the decorator still targets the original field.
+
+```py
+import sys
+from pydantic import BaseModel, field_validator
+
+class Factory:
+    parse = field_validator("a", mode="before")
+
+if len(sys.argv) > 1:
+    Factory.parse = field_validator("b", mode="before")
+
+class Pair(BaseModel, strict=True):
+    a: int
+    b: int
+    c: int
+
+    @Factory.parse
+    @classmethod
+    def convert(cls, value: str | int) -> int:
+        return int(value)
+
+Pair(a="1", b=2, c=3)
+Pair(a=1, b="2", c=3)
+Pair(a=1, b=2, c="3")  # error: [invalid-argument-type]
+```
+
 ## Reassigning a field validator decorator
 
 The last assignment before the class definition determines which field accepts a string.
@@ -1425,6 +1532,22 @@ class Strict(BaseModel, strict=True):
     _convert = Saved.parse
 
 Strict(a="1")  # error: [invalid-argument-type]
+```
+
+A validator saved on an instance keeps its registration when read through that instance.
+
+```py
+class Holder:
+    def __init__(self) -> None:
+        self.parse = field_validator("a", mode="before")(convert)
+
+holder = Holder()
+
+class Parsed(BaseModel, strict=True):
+    a: int
+    _convert = holder.parse
+
+Parsed(a="1")
 ```
 
 ## Conditional validator overrides
