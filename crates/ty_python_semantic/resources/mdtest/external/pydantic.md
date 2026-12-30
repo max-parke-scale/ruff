@@ -1227,6 +1227,19 @@ WithQualifiedFactory(count=1)
 WithQualifiedDecorator(count=1)
 ```
 
+A decorated function at module scope can also supply the validator.
+
+```py
+@field_validator("count", mode="before")
+def as_text(value: int) -> str:
+    return str(value)
+
+class WithDecoratedFunction(CountModel):
+    _convert = as_text
+
+WithDecoratedFunction(count=1)
+```
+
 A subclass inherits a validator's registration when it overrides the method without decorating it.
 An unreachable override leaves the inherited method in place.
 
@@ -1330,6 +1343,23 @@ class FromIntList(FromList[int]):
 FromIntList(item=[1])
 ```
 
+A recursive alias with no type variables still constrains the input.
+
+```py
+type Tree = int | list[Tree]
+
+class Nodes(BaseModel):
+    count: int
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def total(cls, value: Tree) -> int:
+        return value if isinstance(value, int) else len(value)
+
+Nodes(count=[1, [2]])
+Nodes(count=object())  # error: [invalid-argument-type]
+```
+
 ## Reassigning a field validator decorator
 
 The last assignment before the class definition determines which field accepts a string.
@@ -1352,6 +1382,79 @@ class Pair(BaseModel, strict=True):
 parse = field_validator("a", mode="before")
 Pair(a=1, b="1")
 Pair(a="1", b=1)  # error: [invalid-argument-type]
+```
+
+## Validators accessed through a class
+
+The last assignment to a decorator determines its target. The decorated method supplies the input
+type.
+
+```py
+from pydantic import BaseModel, field_validator
+
+class Helpers:
+    parse = field_validator("a", mode="before")
+    parse = field_validator("b", mode="before")
+
+class Pair(BaseModel, strict=True):
+    a: int
+    b: int
+
+    @Helpers.parse
+    @classmethod
+    def convert(cls, value: str) -> int:
+        return int(value.strip())
+
+Pair(a=1, b="1")
+Pair(a="1", b="1")  # error: [invalid-argument-type]
+Pair(a=1, b=object())  # error: [invalid-argument-type]
+```
+
+Reading an applied validator through a class returns the wrapped function. Assigning that function
+to a model leaves the field's normal input check in place.
+
+```py
+def convert(value: str) -> int:
+    return int(value)
+
+class Saved:
+    parse = field_validator("a", mode="before")(convert)
+
+class Strict(BaseModel, strict=True):
+    a: int
+    _convert = Saved.parse
+
+Strict(a="1")  # error: [invalid-argument-type]
+```
+
+## Conditional validator overrides
+
+A plain function keeps the inherited validator for `a`. A decorated function replaces it with a
+validator for `b`. Both calls are possible, and `c` stays strict in either branch.
+
+```py
+import sys
+from pydantic import BaseModel, field_validator
+
+def convert(value: int | str) -> int:
+    return int(value)
+
+class Parent(BaseModel, strict=True):
+    a: int
+    b: int
+    c: int
+    parse = field_validator("a", mode="before")(convert)
+
+saved = convert
+if len(sys.argv) > 1:
+    saved = field_validator("b", mode="before")(convert)
+
+class Child(Parent):
+    parse = saved
+
+Child(a="1", b=2, c=3)
+Child(a=1, b="2", c=3)
+Child(a=1, b=2, c="3")  # error: [invalid-argument-type]
 ```
 
 ## Inherited validators in multiple inheritance

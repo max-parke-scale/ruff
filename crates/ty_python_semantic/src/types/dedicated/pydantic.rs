@@ -34,7 +34,7 @@ use crate::types::known_instance::FieldInstance;
 use crate::types::member::class_member;
 use crate::types::special_form::SpecialFormType;
 use crate::types::type_alias::PEP695TypeAliasType;
-use crate::types::visitor::any_over_type_expanding_aliases;
+use crate::types::visitor::may_contain_typevar_matching;
 use crate::types::{
     ClassBase, ClassType, DataclassTransformerParams, FunctionType, KnownClass, KnownFunction,
     KnownInstanceType, KnownUnion, MemberLookupPolicy, Parameter, Parameters, Signature,
@@ -1112,8 +1112,8 @@ pub(in crate::types) fn raw_field_validator_inputs<'db>(
                     continue;
                 }
                 bound_names.insert(name.clone());
-                let candidates = validator_registrations(db, definition, &field_names);
-                let definite = reachability.is_always_true() && candidates.len() == 1;
+                let (candidates, unique) = validator_registrations(db, definition, &field_names);
+                let definite = reachability.is_always_true() && unique;
                 for registration in candidates {
                     registrations.push((name.clone(), registration, definite, rebound));
                 }
@@ -1197,147 +1197,163 @@ struct ValidatorRegistration<'db> {
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum ValidatorSource {
+enum ValidatorSource<'db> {
     Applied,
-    Decorator,
+    Decorator(Option<Definition<'db>>),
 }
 
 fn validator_registrations<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     field_names: &FxHashSet<Name>,
-) -> Vec<ValidatorRegistration<'db>> {
-    let mut pending = Vec::new();
-    match definition.kind(db) {
-        DefinitionKind::Function(function) => {
-            if !function.has_decorators() {
-                return Vec::new();
-            }
-            let module = parsed_module(db, definition.python_file(db)).load(db);
-            let node = function.node(&module);
-            let decorators = function_known_decorators(db, definition);
-            let expression_type = |expr: &Expr| decorators.expression_type(expr);
-            for (index, decorator) in node.decorator_list.iter().enumerate() {
-                let expr = &decorator.expression;
-                if let Expr::Call(call) = expr {
-                    let explicit = index == 0
-                        && node.decorator_list.len() == 2
-                        && function_known_decorator_flags(db, definition)
-                            == FunctionDecorators::CLASSMETHOD;
-                    if let Some(registration) = validator_call(
-                        db,
-                        call,
-                        field_names,
-                        explicit.then_some(definition),
-                        expression_type,
-                    ) {
-                        return vec![registration];
-                    }
-                } else if !matches!(
-                    expression_type(expr),
-                    Some(Type::ClassLiteral(_) | Type::FunctionLiteral(_))
-                ) {
-                    pending.extend(
-                        validator_aliases(db, definition, expr, expression_type)
-                            .into_iter()
-                            .map(|alias| (alias, ValidatorSource::Decorator)),
-                    );
-                }
-            }
-        }
-        DefinitionKind::Assignment(_) | DefinitionKind::AnnotatedAssignment(_) => {
-            pending.push((definition, ValidatorSource::Applied));
-        }
-        _ => return Vec::new(),
-    }
-
+) -> (Vec<ValidatorRegistration<'db>>, bool) {
+    let mut pending = vec![(definition, ValidatorSource::Applied)];
     let mut visited = FxHashSet::default();
     let mut registrations = Vec::new();
+    let mut unambiguous = true;
     while let Some((origin, source)) = pending.pop() {
         if !visited.insert((origin, source)) {
             continue;
         }
-        let module = parsed_module(db, origin.python_file(db)).load(db);
-        let Some(value) = origin.kind(db).value(&module) else {
-            continue;
-        };
-        // A saved validator has already applied its decorator to a function.
-        let (expr, source) = match (source, value) {
-            (ValidatorSource::Applied, Expr::Call(call)) => {
-                (call.func.as_ref(), ValidatorSource::Decorator)
-            }
-            _ => (value, source),
-        };
-        let expression_type = |expr: &Expr| Some(definition_expression_type(db, origin, expr));
-        if let Expr::Call(call) = expr {
-            if let Some(registration) = validator_call(db, call, field_names, None, expression_type)
+        let kind = origin.kind(db);
+        let function = match kind {
+            DefinitionKind::Function(function)
+                if source == ValidatorSource::Applied && function.has_decorators() =>
             {
-                registrations.push(registration);
+                Some(function)
             }
-        } else if source == ValidatorSource::Applied
-            || !matches!(
-                expression_type(expr),
-                Some(Type::ClassLiteral(_) | Type::FunctionLiteral(_))
-            )
-        {
-            pending.extend(
-                validator_aliases(db, origin, expr, expression_type)
-                    .into_iter()
-                    .map(|alias| (alias, source)),
-            );
+            DefinitionKind::Assignment(_) | DefinitionKind::AnnotatedAssignment(_) => None,
+            _ => continue,
+        };
+        let module = parsed_module(db, origin.python_file(db)).load(db);
+        let decorators = function.map(|_| function_known_decorators(db, origin));
+        let expression_type = |expr: &Expr| match &decorators {
+            Some(decorators) => decorators.expression_type(expr),
+            None => Some(definition_expression_type(db, origin, expr)),
+        };
+        let mut inspect = |expr: &Expr, source| {
+            if let (ValidatorSource::Decorator(method), Expr::Call(call)) = (source, expr) {
+                if let Some(registration) =
+                    validator_call(db, call, field_names, method, expression_type)
+                {
+                    registrations.push(registration);
+                }
+            } else if source == ValidatorSource::Applied
+                || !matches!(
+                    expression_type(expr),
+                    Some(Type::ClassLiteral(_) | Type::FunctionLiteral(_))
+                )
+            {
+                let aliases = validator_aliases(db, origin, expr, source, expression_type);
+                // A non-validator alternative keeps the inherited registration live.
+                unambiguous &= aliases.len() <= 1;
+                pending.extend(aliases.into_iter().map(|alias| (alias, source)));
+            }
+        };
+
+        if let Some(function) = function {
+            let node = function.node(&module);
+            for (index, decorator) in node.decorator_list.iter().enumerate() {
+                let explicit = origin == definition
+                    && index == 0
+                    && node.decorator_list.len() == 2
+                    && function_known_decorator_flags(db, origin)
+                        == FunctionDecorators::CLASSMETHOD;
+                inspect(
+                    &decorator.expression,
+                    ValidatorSource::Decorator(explicit.then_some(origin)),
+                );
+            }
+        } else if let Some(value) = kind.value(&module) {
+            if let (ValidatorSource::Applied, Expr::Call(call)) = (source, value) {
+                inspect(&call.func, ValidatorSource::Decorator(None));
+            } else {
+                inspect(value, source);
+            }
         }
     }
-    registrations
+    let definite = unambiguous && registrations.len() == 1;
+    (registrations, definite)
 }
 
 fn validator_aliases<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     expr: &Expr,
+    source: ValidatorSource<'db>,
     expression_type: impl Fn(&Expr) -> Option<Type<'db>>,
 ) -> Vec<Definition<'db>> {
-    let scope = definition.scope(db);
-    let env = ProgramEnvironment::from_scope(scope);
-    let definitions = match expr {
-        Expr::Name(name) => {
-            let index = semantic_index(db, definition.program_file(db));
-            let place = PlaceExpr::from_expr_name(name);
-            let resolver = PlaceLoadResolver::new(
-                db,
-                &env,
-                index,
-                scope,
-                &place,
-                PlaceLoadMode::AtExpression(expr.into()),
-                None,
-            );
-            let resolution = DefinitionResolution::from_resolver(db, resolver);
-            resolution
-                .definitions()
-                .iter()
-                .flat_map(|&binding| {
-                    resolve_definition(
-                        db,
-                        &env,
-                        binding,
-                        Some(&name.id),
-                        ImportAliasResolution::ResolveAliases,
-                    )
-                })
-                .collect()
-        }
+    let (name, receiver) = match expr {
+        Expr::Name(name) => (&name.id, None),
         Expr::Attribute(attr) => {
             let Some(receiver) = expression_type(&attr.value) else {
                 return Vec::new();
             };
-            definitions_for_attribute(db, &env, receiver, &attr.attr.id)
+            // Reading an applied validator through its class unwraps the descriptor.
+            if source == ValidatorSource::Applied && !matches!(receiver, Type::ModuleLiteral(_)) {
+                return Vec::new();
+            }
+            (&attr.attr.id, Some(receiver))
         }
         _ => return Vec::new(),
     };
-    definitions
-        .into_iter()
-        .filter_map(|resolved| resolved.definition())
-        .collect()
+
+    let scope = definition.scope(db);
+    let env = ProgramEnvironment::from_scope(scope);
+    let index = semantic_index(db, definition.program_file(db));
+    let mut bindings = Vec::new();
+    if let Some(place) = PlaceExpr::try_from_expr(expr)
+        && index.try_expression_use_id(expr.into()).is_some()
+    {
+        let resolver = PlaceLoadResolver::new(
+            db,
+            &env,
+            index,
+            scope,
+            &place,
+            PlaceLoadMode::AtExpression(expr.into()),
+            None,
+        );
+        let resolution = DefinitionResolution::from_resolver(db, resolver);
+        bindings.extend_from_slice(resolution.definitions());
+    }
+
+    let mut exported = Vec::new();
+    if bindings.is_empty()
+        && let Some(receiver) = receiver
+    {
+        exported = definitions_for_attribute(db, &env, receiver, name);
+    }
+    bindings.retain(|&binding| {
+        if binding.kind(db).is_import() {
+            exported.extend(resolve_definition(
+                db,
+                &env,
+                binding,
+                Some(name),
+                ImportAliasResolution::ResolveAliases,
+            ));
+            false
+        } else {
+            true
+        }
+    });
+
+    // Navigation also returns earlier assignments. Only the exported bindings supply a value.
+    bindings.extend(
+        exported
+            .into_iter()
+            .filter_map(|resolved| resolved.definition())
+            .filter(|binding| {
+                DefinitionResolution::from_bindings(
+                    db,
+                    use_def_map(db, binding.scope(db)).end_of_scope_bindings(binding.place(db)),
+                )
+                .definitions()
+                .contains(binding)
+            }),
+    );
+    bindings
 }
 
 fn validator_call<'db>(
@@ -1428,7 +1444,7 @@ fn explicit_classmethod_input<'db>(
     if input.is_dynamic() || input.is_object() {
         return None;
     }
-    let generic = any_over_type_expanding_aliases(db, &env, input, Type::is_type_var);
+    let generic = may_contain_typevar_matching(db, &env, input, |_| true);
     (!generic).then_some(input)
 }
 
