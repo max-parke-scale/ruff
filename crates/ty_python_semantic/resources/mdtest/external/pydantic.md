@@ -1196,6 +1196,37 @@ AssignedModel(count=1)
 ReusedDecorator(count=1)
 ```
 
+A model can reuse a validator that already wraps a function, or look up a decorator on a helper
+class.
+
+```py
+saved_field = field_validator("count", mode="before")(stringify)
+saved_model = model_validator(mode="before")(stringify_count)
+
+class WithSavedField(CountModel):
+    _convert = saved_field
+
+class WithSavedModel(CountModel):
+    _convert = saved_model
+
+class Helpers:
+    as_text = field_validator("count", mode="before")
+
+class WithQualifiedFactory(CountModel):
+    _convert = Helpers.as_text(stringify)
+
+class WithQualifiedDecorator(CountModel):
+    @Helpers.as_text
+    @classmethod
+    def convert(cls, value: int) -> str:
+        return str(value)
+
+WithSavedField(count=1)
+WithSavedModel(count=1)
+WithQualifiedFactory(count=1)
+WithQualifiedDecorator(count=1)
+```
+
 A subclass inherits a validator's registration when it overrides the method without decorating it.
 An unreachable override leaves the inherited method in place.
 
@@ -1278,6 +1309,82 @@ Size(size=[1])
 FirstInt(item=[1])
 Total(total=[1])
 Total(total="1")  # error: [invalid-argument-type]
+```
+
+An alias defined on a generic model can use the model's type variable without taking a type
+argument.
+
+```py
+class FromList[T](BaseModel):
+    type Inputs = list[T]
+    item: T
+
+    @field_validator("item", mode="before")
+    @classmethod
+    def first(cls, value: Inputs) -> T:
+        return value[0]
+
+class FromIntList(FromList[int]):
+    pass
+
+FromIntList(item=[1])
+```
+
+## Reassigning a field validator decorator
+
+The last assignment before the class definition determines which field accepts a string.
+
+```py
+from pydantic import BaseModel, field_validator
+
+parse = field_validator("a", mode="before")
+parse = field_validator("b", mode="before")
+
+class Pair(BaseModel, strict=True):
+    a: int
+    b: int
+
+    @parse
+    @classmethod
+    def convert(cls, value: int | str) -> int:
+        return int(value)
+
+parse = field_validator("a", mode="before")
+Pair(a=1, b="1")
+Pair(a="1", b=1)  # error: [invalid-argument-type]
+```
+
+## Inherited validators in multiple inheritance
+
+Each base contributes its inherited validators. The left base inherits a validator for `a`, so that
+registration takes precedence over the right base's validator for `b`.
+
+```py
+from pydantic import BaseModel, field_validator
+
+class Pair(BaseModel, strict=True):
+    a: int
+    b: int
+
+    @field_validator("a", mode="before")
+    @classmethod
+    def parse(cls, value: str) -> int:
+        return int(value.strip())
+
+class Left(Pair):
+    pass
+
+class Right(Pair):
+    @field_validator("b", mode="before")
+    @classmethod
+    def parse(cls, value: str) -> int:
+        return int(value.strip())
+
+class Both(Left, Right):
+    pass
+
+Both(a="1", b=2)
+Both(a="1", b="2")  # error: [invalid-argument-type]
 ```
 
 ## `validate_by_name`, `validate_by_alias`
