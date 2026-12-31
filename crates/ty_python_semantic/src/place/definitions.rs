@@ -49,17 +49,10 @@ impl<'db> DefinitionResolution<'db> {
     }
 
     pub(crate) fn from_resolver(db: &'db dyn Db, resolver: PlaceLoadResolver<'db, '_>) -> Self {
-        Self::from_resolver_with_place(db, resolver).0
-    }
-
-    pub(crate) fn from_resolver_with_place(
-        db: &'db dyn Db,
-        resolver: PlaceLoadResolver<'db, '_>,
-    ) -> (Self, Place<'db>) {
         let mut resolution = Self::new();
         let resolved_load = resolver.resolve(|source| resolution.add_source(db, source));
         resolution.crosses_scope_declaration = resolved_load.crosses_scope_declaration;
-        (resolution, resolved_load.place.place)
+        resolution
     }
 
     pub(crate) fn from_bindings(

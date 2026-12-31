@@ -1,23 +1,21 @@
 use crate::ProgramEnvironment;
 use ruff_db::parsed::{parsed_module, parsed_string_annotation};
 use ruff_db::source::source_text;
-use ruff_python_ast::{ArgOrKeyword, Arguments, Expr, ExprCall, ExprDict, Keyword, name::Name};
+use ruff_python_ast::{
+    ArgOrKeyword, Arguments, Decorator, Expr, ExprCall, ExprDict, Keyword, name::Name,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{KnownModule, file_to_module, resolve_module_for_import_from};
+use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::{
-    ProgramFile,
     definition::{Definition, DefinitionKind},
-    place::PlaceExpr,
-    place_table, receiver_attribute_places,
+    place_table,
     scope::ScopeId,
     semantic_index, use_def_map,
 };
 
 use crate::Db;
 use crate::diagnostic::format_enumeration;
-use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::place::{DefinedPlace, Definedness, Place, Provenance, known_module_symbol};
-use crate::place_load::{PlaceLoadMode, PlaceLoadResolver};
 use crate::reachability::ReachabilityConstraintsExtension;
 use crate::types::call::Bindings;
 use crate::types::class::{CodeGeneratorKind, FieldKind};
@@ -1056,13 +1054,14 @@ pub(in crate::types) fn constructor_parameter_type<'db>(
     lax_input_type(db, &env, field_type)
 }
 
-#[derive(Clone, Copy)]
-enum RawFieldValidator<'db> {
-    BeforeOrPlain(Option<Definition<'db>>),
-    OtherPreprocessor,
+#[derive(Default)]
+struct RawFieldValidators<'db> {
+    fields: FxHashMap<Name, Option<Definition<'db>>>,
+    wrapped_fields: FxHashSet<Name>,
+    skip_narrowing: bool,
 }
 
-/// Return the Python input types for fields with a before or plain validator.
+/// Collect raw input types from directly decorated methods, including inherited validators.
 #[salsa::tracked(
     returns(ref),
     cycle_initial=|_, _, _, _, _| FxHashMap::default(),
@@ -1076,414 +1075,154 @@ pub(in crate::types) fn raw_field_validator_inputs<'db>(
     if field_names.is_empty() {
         return FxHashMap::default();
     }
-    let field_names: FxHashSet<_> = field_names.into_iter().collect();
-    let mut fields = FxHashMap::default();
-    let mut has_unresolved_preprocessor =
-        model_init_behavior(db, class) == ModelInitBehavior::CustomVariadic;
-
-    let mut by_base = FxHashMap::default();
-    let mut bound_names = FxHashSet::default();
+    let field_names = field_names.into_iter().collect();
+    let mut validators = RawFieldValidators::default();
+    let mut shadowed_symbols = FxHashSet::default();
 
     for base in class.iter_mro(db, None).filter_map(ClassBase::into_class) {
-        // Pydantic also collects validators from mixins after BaseModel in the MRO.
-        if matches!(
-            base.known(db),
-            Some(KnownClass::PydanticBaseModel | KnownClass::Object)
-        ) {
-            continue;
+        if base.is_known(db, KnownClass::PydanticBaseModel) {
+            break;
         }
         let Some(base) = base.static_class_literal(db) else {
             continue;
         };
+        // Multiple bases can contribute validators in a different order from method lookup.
+        validators.skip_narrowing |= base.explicit_bases(db).len() > 1;
         let body_scope = base.body_scope(db);
         let use_def = use_def_map(db, body_scope);
         let table = place_table(db, body_scope);
-        let mut registrations = Vec::new();
 
-        for (symbol_id, bindings) in use_def.all_end_of_scope_symbol_bindings() {
-            let name = table.symbol(symbol_id).name();
-            let predicates = bindings.predicates();
-            let constraints = bindings.reachability_constraints();
-            let rebound = bound_names.contains(name);
-            for binding in bindings {
-                let Some(definition) = binding.binding.definition() else {
+        for (symbol_id, declarations) in use_def.all_end_of_scope_symbol_declarations() {
+            let name = table.symbol(symbol_id).name().clone();
+            if !shadowed_symbols.insert(name) {
+                continue;
+            }
+            let predicates = declarations.predicates();
+            let constraints = declarations.reachability_constraints();
+            for declaration in declarations {
+                let Some(definition) = declaration.declaration.definition() else {
                     continue;
                 };
+                let DefinitionKind::Function(function) = definition.kind(db) else {
+                    continue;
+                };
+                if !function.has_decorators() {
+                    continue;
+                }
                 let reachability =
-                    constraints.evaluate(db, predicates, binding.reachability_constraint);
+                    constraints.evaluate(db, predicates, declaration.reachability_constraint);
                 if reachability.is_always_false() {
                     continue;
                 }
-                bound_names.insert(name.clone());
-                let (candidates, unique) = validator_registrations(db, definition, &field_names);
-                let definite = reachability.is_always_true() && unique;
-                for registration in candidates {
-                    registrations.push((name.clone(), registration, definite, rebound));
-                }
-            }
-        }
-        by_base.insert(base, registrations);
-    }
-
-    // Each model contributes its full registry, including inherited validators.
-    // Method lookup above follows the ordinary MRO even when the registration order differs.
-    let mut pending = vec![class];
-    let mut registered = FxHashSet::default();
-    while let Some(base) = pending.pop() {
-        let Some(registrations) = by_base.remove(&base) else {
-            continue;
-        };
-        if is_model(db, base) {
-            pending.extend(
-                base.iter_mro(db, None)
-                    .rev()
-                    .filter_map(ClassBase::into_class)
-                    .filter_map(|parent| parent.static_class_literal(db))
-                    .filter(|parent| by_base.contains_key(parent)),
-            );
-        }
-
-        for (name, registration, definite, rebound) in registrations {
-            let key = (name, registration.kind);
-            if registered.contains(&key) {
-                continue;
-            }
-            if definite {
-                registered.insert(key);
-            }
-            has_unresolved_preprocessor |= registration.unresolved;
-            for (name, validator) in registration.targets {
-                let validator = match validator {
-                    RawFieldValidator::BeforeOrPlain(_) if rebound || !definite => {
-                        RawFieldValidator::BeforeOrPlain(None)
-                    }
-                    validator => validator,
-                };
-                // Another validator may transform the value first.
-                fields
-                    .entry(name)
-                    .and_modify(|existing| {
-                        if !matches!(
-                            (*existing, validator),
-                            (
-                                RawFieldValidator::OtherPreprocessor,
-                                RawFieldValidator::OtherPreprocessor
-                            )
-                        ) {
-                            *existing = RawFieldValidator::BeforeOrPlain(None);
-                        }
-                    })
-                    .or_insert(validator);
+                let module = parsed_module(db, definition.python_file(db)).load(db);
+                validators.record_method(
+                    db,
+                    definition,
+                    &function.node(&module).decorator_list,
+                    reachability.is_always_true(),
+                    &field_names,
+                );
             }
         }
     }
 
-    fields
+    let can_narrow = !validators.skip_narrowing
+        && !validators.fields.is_empty()
+        && model_init_behavior(db, class) != ModelInitBehavior::CustomVariadic;
+    validators
+        .fields
         .into_iter()
-        .filter_map(|(name, validator)| match validator {
-            RawFieldValidator::BeforeOrPlain(definition) => {
-                let input = definition
-                    .filter(|_| !has_unresolved_preprocessor)
-                    .and_then(|definition| explicit_classmethod_input(db, definition))
-                    .unwrap_or_else(Type::any);
-                Some((name, input))
-            }
-            RawFieldValidator::OtherPreprocessor => None,
+        .map(|(name, definition)| {
+            let input = definition
+                .filter(|_| can_narrow && !validators.wrapped_fields.contains(&name))
+                .and_then(|definition| explicit_classmethod_input(db, definition))
+                .unwrap_or_else(Type::any);
+            (name, input)
         })
         .collect()
 }
 
-struct ValidatorRegistration<'db> {
-    kind: KnownFunction,
-    unresolved: bool,
-    targets: Vec<(Name, RawFieldValidator<'db>)>,
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum ValidatorSource<'db> {
-    Applied,
-    Decorator(Option<Definition<'db>>),
-}
-
-fn validator_registrations<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    field_names: &FxHashSet<Name>,
-) -> (Vec<ValidatorRegistration<'db>>, bool) {
-    let mut pending = vec![(definition, ValidatorSource::Applied)];
-    let mut visited = FxHashSet::default();
-    let mut registrations = Vec::new();
-    let mut unambiguous = true;
-    while let Some((origin, source)) = pending.pop() {
-        if !visited.insert((origin, source)) {
-            continue;
-        }
-        let kind = origin.kind(db);
-        let function = match kind {
-            DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => {
-                if let Some(imported) = imported_validator_bindings(db, origin) {
-                    let aliases = imported.definitions();
-                    unambiguous &= aliases.len() <= 1;
-                    pending.extend(aliases.iter().map(|&alias| (alias, source)));
-                }
+impl<'db> RawFieldValidators<'db> {
+    fn record_method(
+        &mut self,
+        db: &'db dyn Db,
+        definition: Definition<'db>,
+        decorators: &[Decorator],
+        definite: bool,
+        field_names: &FxHashSet<Name>,
+    ) {
+        let inferred = function_known_decorators(db, definition);
+        for (index, decorator) in decorators.iter().enumerate() {
+            let Some(call) = decorator.expression.as_call_expr() else {
+                continue;
+            };
+            let Some(Type::FunctionLiteral(function)) = inferred.expression_type(&call.func) else {
+                continue;
+            };
+            let kind = function.known(db);
+            if matches!(
+                kind,
+                Some(
+                    KnownFunction::PydanticLegacyValidator
+                        | KnownFunction::PydanticLegacyRootValidator
+                )
+            ) {
+                self.skip_narrowing |= call.arguments.find_keyword("pre").is_some_and(|pre| {
+                    inferred.expression_type(&pre.value) != Some(Type::bool_literal(false))
+                });
                 continue;
             }
-            DefinitionKind::Function(function)
-                if source == ValidatorSource::Applied && function.has_decorators() =>
-            {
-                Some(function)
+            let Some(mode) = call.arguments.find_keyword("mode") else {
+                continue;
+            };
+            let mode = inferred
+                .expression_type(&mode.value)
+                .and_then(Type::as_string_literal)
+                .map(|literal| literal.value(db));
+            if mode == Some("after") {
+                continue;
             }
-            DefinitionKind::Assignment(_) | DefinitionKind::AnnotatedAssignment(_) => None,
-            _ => continue,
-        };
-        let module = parsed_module(db, origin.python_file(db)).load(db);
-        let decorators = function.map(|_| function_known_decorators(db, origin));
-        let expression_type = |expr: &Expr| match &decorators {
-            Some(decorators) => decorators.expression_type(expr),
-            None => Some(definition_expression_type(db, origin, expr)),
-        };
-        let mut inspect = |expr: &Expr, source| {
-            if let (ValidatorSource::Decorator(method), Expr::Call(call)) = (source, expr) {
-                if let Some(registration) =
-                    validator_call(db, call, field_names, method, expression_type)
-                {
-                    registrations.push(registration);
+            if kind == Some(KnownFunction::PydanticModelValidator) {
+                self.skip_narrowing = true;
+                continue;
+            }
+            if kind != Some(KnownFunction::PydanticFieldValidator) {
+                continue;
+            }
+
+            let explicit = definite
+                && index == 0
+                && decorators.len() == 2
+                && function_known_decorator_flags(db, definition)
+                    == FunctionDecorators::CLASSMETHOD;
+            for field in &call.arguments.args {
+                let Some(target) = inferred
+                    .expression_type(field)
+                    .and_then(Type::as_string_literal)
+                else {
+                    self.skip_narrowing = true;
+                    continue;
+                };
+                let target = target.value(db);
+                if !matches!(mode, Some("before" | "plain")) {
+                    if target == "*" {
+                        self.skip_narrowing = true;
+                    } else {
+                        self.wrapped_fields.insert(Name::new(target));
+                    }
+                } else if target == "*" {
+                    self.fields
+                        .extend(field_names.iter().cloned().map(|name| (name, None)));
+                } else if let Some(name) = field_names.get(target) {
+                    // With multiple validators, another method may see the raw value first.
+                    self.fields
+                        .entry(name.clone())
+                        .and_modify(|candidate| *candidate = None)
+                        .or_insert(explicit.then_some(definition));
                 }
-            } else if source == ValidatorSource::Applied
-                || !matches!(
-                    expression_type(expr),
-                    Some(Type::ClassLiteral(_) | Type::FunctionLiteral(_))
-                )
-            {
-                let aliases = validator_aliases(db, origin, expr, source, expression_type);
-                // A non-validator alternative keeps the inherited registration live.
-                unambiguous &= aliases.len() <= 1;
-                pending.extend(aliases.into_iter().map(|alias| (alias, source)));
-            }
-        };
-
-        if let Some(function) = function {
-            let node = function.node(&module);
-            for (index, decorator) in node.decorator_list.iter().enumerate() {
-                let explicit = origin == definition
-                    && index == 0
-                    && node.decorator_list.len() == 2
-                    && function_known_decorator_flags(db, origin)
-                        == FunctionDecorators::CLASSMETHOD;
-                inspect(
-                    &decorator.expression,
-                    ValidatorSource::Decorator(explicit.then_some(origin)),
-                );
-            }
-        } else if let Some(value) = kind.value(&module) {
-            if let (ValidatorSource::Applied, Expr::Call(call)) = (source, value) {
-                inspect(&call.func, ValidatorSource::Decorator(None));
-            } else {
-                inspect(value, source);
             }
         }
     }
-    let definite = unambiguous && registrations.len() == 1;
-    (registrations, definite)
-}
-
-fn imported_validator_bindings<'db>(
-    db: &'db dyn Db,
-    origin: Definition<'db>,
-) -> Option<DefinitionResolution<'db>> {
-    let module = parsed_module(db, origin.python_file(db)).load(db);
-    let (import, name) = match origin.kind(db) {
-        DefinitionKind::ImportFrom(import) => {
-            (import.import(&module), import.alias(&module).name.id())
-        }
-        DefinitionKind::StarImport(import) => {
-            let table = place_table(db, origin.scope(db));
-            (
-                import.import(&module),
-                table.symbol(origin.place(db).as_symbol()?).name(),
-            )
-        }
-        _ => return None,
-    };
-    let file = origin.program_file(db);
-    let imported = resolve_module_for_import_from(db, file.as_importing_file(db), import)?;
-    let target = ProgramFile::new(db, imported.file(db)?, file.program(db));
-    definitions_for_module_global(db, target, name)
-}
-
-fn validator_aliases<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    expr: &Expr,
-    source: ValidatorSource<'db>,
-    expression_type: impl Fn(&Expr) -> Option<Type<'db>>,
-) -> Vec<Definition<'db>> {
-    let attribute = match expr {
-        Expr::Name(_) => None,
-        Expr::Attribute(attr) => {
-            let Some(receiver) = expression_type(&attr.value) else {
-                return Vec::new();
-            };
-            // Reading an applied validator through a class unwraps the descriptor.
-            if source == ValidatorSource::Applied && receiver.to_class_type(db).is_some() {
-                return Vec::new();
-            }
-            Some((&attr.attr.id, receiver))
-        }
-        _ => return Vec::new(),
-    };
-    let scope = definition.scope(db);
-    let env = ProgramEnvironment::from_scope(scope);
-    let index = semantic_index(db, definition.program_file(db));
-    let mut bindings = Vec::new();
-    if let Some(place) = PlaceExpr::try_from_expr(expr)
-        && index.try_expression_use_id(expr.into()).is_some()
-    {
-        let resolver = PlaceLoadResolver::new(
-            db,
-            &env,
-            index,
-            scope,
-            &place,
-            PlaceLoadMode::AtExpression(expr.into()),
-            None,
-        );
-        let (resolution, place) = DefinitionResolution::from_resolver_with_place(db, resolver);
-        bindings.extend_from_slice(resolution.definitions());
-        if place.is_definitely_bound() {
-            return bindings;
-        }
-    }
-
-    let Some((name, receiver)) = attribute else {
-        return bindings;
-    };
-    if let Type::ModuleLiteral(module) = receiver {
-        if let Some(file) = module.module(db).file(db)
-            && let Some(global) =
-                definitions_for_module_global(db, ProgramFile::new(db, file, env.program(db)), name)
-        {
-            bindings.extend_from_slice(global.definitions());
-        }
-        return bindings;
-    }
-
-    let Some(class) = (match receiver {
-        Type::NominalInstance(instance) => Some(instance.class(db, &env)),
-        _ => receiver.to_class_type(db),
-    }) else {
-        return bindings;
-    };
-    for base in class
-        .iter_mro(db)
-        .filter_map(ClassBase::into_class)
-        .filter_map(|base| base.static_class_literal(db))
-    {
-        let scope = base.body_scope(db);
-        if matches!(receiver, Type::NominalInstance(_)) {
-            for (method, member) in receiver_attribute_places(db, scope, name) {
-                let method = method.to_scope_id(db, scope.program_file(db));
-                let assignments = DefinitionResolution::from_bindings(
-                    db,
-                    use_def_map(db, method).end_of_scope_bindings(member.into()),
-                );
-                bindings.extend_from_slice(assignments.definitions());
-            }
-        }
-        if matches!(source, ValidatorSource::Decorator(_))
-            && let Some(symbol) = place_table(db, scope).symbol_id(name)
-        {
-            let declared = DefinitionResolution::from_bindings(
-                db,
-                use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
-            );
-            bindings.extend_from_slice(declared.definitions());
-            if class_member(db, scope, name)
-                .inner
-                .place
-                .is_definitely_bound()
-            {
-                break;
-            }
-        }
-    }
-    bindings
-}
-
-fn validator_call<'db>(
-    db: &'db dyn Db,
-    call: &ExprCall,
-    field_names: &FxHashSet<Name>,
-    explicit: Option<Definition<'db>>,
-    expression_type: impl Fn(&Expr) -> Option<Type<'db>>,
-) -> Option<ValidatorRegistration<'db>> {
-    let kind = expression_type(&call.func)?
-        .as_function_literal()?
-        .known(db)?;
-    let mut registration = ValidatorRegistration {
-        kind,
-        unresolved: false,
-        targets: Vec::new(),
-    };
-    let has_kwargs = || {
-        call.arguments
-            .keywords
-            .iter()
-            .any(|keyword| keyword.arg.is_none())
-    };
-    let mode_keyword = call.arguments.find_keyword("mode");
-    let mode = mode_keyword
-        .and_then(|mode| expression_type(&mode.value))
-        .and_then(Type::as_string_literal)
-        .map(|mode| mode.value(db));
-    let validator = match kind {
-        KnownFunction::PydanticModelValidator => {
-            registration.unresolved = mode != Some("after");
-            return Some(registration);
-        }
-        KnownFunction::PydanticLegacyRootValidator | KnownFunction::PydanticLegacyValidator => {
-            let pre = call.arguments.find_keyword("pre");
-            if !pre.map_or_else(has_kwargs, |pre| {
-                expression_type(&pre.value) != Some(Type::bool_literal(false))
-            }) {
-                return Some(registration);
-            }
-            if kind == KnownFunction::PydanticLegacyRootValidator {
-                registration.unresolved = true;
-                return Some(registration);
-            }
-            RawFieldValidator::OtherPreprocessor
-        }
-        KnownFunction::PydanticFieldValidator => match mode {
-            Some("before" | "plain") => RawFieldValidator::BeforeOrPlain(explicit),
-            Some("wrap") => RawFieldValidator::OtherPreprocessor,
-            None if mode_keyword.is_some() || has_kwargs() => RawFieldValidator::OtherPreprocessor,
-            _ => return Some(registration),
-        },
-        _ => return None,
-    };
-
-    for field in &call.arguments.args {
-        let Some(name) = expression_type(field)
-            .and_then(Type::as_string_literal)
-            .map(|name| name.value(db))
-        else {
-            registration.unresolved = true;
-            continue;
-        };
-        if name == "*" {
-            let validator = match validator {
-                RawFieldValidator::BeforeOrPlain(_) => RawFieldValidator::BeforeOrPlain(None),
-                RawFieldValidator::OtherPreprocessor => RawFieldValidator::OtherPreprocessor,
-            };
-            registration
-                .targets
-                .extend(field_names.iter().cloned().map(|name| (name, validator)));
-        } else if let Some(name) = field_names.get(name) {
-            registration.targets.push((name.clone(), validator));
-        }
-    }
-    Some(registration)
 }
 
 /// Get the declared Python value type from an explicitly declared class method.
@@ -1494,12 +1233,11 @@ fn explicit_classmethod_input<'db>(
     let function = infer_definition_types(db, definition).function_type(definition)?;
     let signature = function.last_definition_signature(db);
     let input = signature.parameters().get_positional(1)?.annotated_type();
-    let env = ProgramEnvironment::from_scope(definition.scope(db));
     if input.is_dynamic() || input.is_object() {
         return None;
     }
-    let generic = may_contain_typevar_matching(db, &env, input, |_| true);
-    (!generic).then_some(input)
+    let env = ProgramEnvironment::from_scope(definition.scope(db));
+    (!may_contain_typevar_matching(db, &env, input, |_| true)).then_some(input)
 }
 
 /// Return the documented Python input type accepted by Pydantic for `field_type` in lax mode.

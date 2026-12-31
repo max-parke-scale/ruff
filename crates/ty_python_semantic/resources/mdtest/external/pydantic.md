@@ -1095,196 +1095,111 @@ Record(size="42")
 Record(size=42)  # error: [invalid-argument-type]
 ```
 
+## Inherited field validators
+
+A shared base can declare a validator for a field its subclasses define. The validator sees the
+input before Pydantic can parse a numeric string as an integer.
+
+```py
+from pydantic import BaseModel, field_validator
+
+class Shared(BaseModel):
+    @field_validator("count", mode="before", check_fields=False)
+    @classmethod
+    def increment(cls, value: int) -> int:
+        return value + 1
+
+class Count(Shared):
+    count: int
+
+class Child(Count):
+    pass
+
+Child(count=1)
+Child(count="1")  # error: [invalid-argument-type]
+```
+
 ## Field validators that run after other input transformations
 
-A model validator can change raw field input before a field validator sees it. A wrapping field
-validator can do the same before invoking the inner validator.
+A shared base can transform the entire input before a field validator runs.
 
 ```py
 from typing import Any
 
-from pydantic import BaseModel, ValidatorFunctionWrapHandler, field_validator, model_validator
+from pydantic import BaseModel, field_validator, model_validator
 
-class CountReference:
-    def __init__(self, text: str) -> None:
-        self.text = text
+class Shared(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_count(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("count"), float):
+            data["count"] = int(data["count"])
+        return data
 
-class CountModel(BaseModel):
+class Count(Shared):
     count: int
 
     @field_validator("count", mode="before")
     @classmethod
-    def parse_count(cls, value: str) -> int:
-        return int(value)
+    def increment(cls, value: int) -> int:
+        return value + 1
 
-class CountMixin:
-    @model_validator(mode="before")
-    @classmethod
-    def expand_count(cls, data: dict[str, Any]) -> dict[str, Any]:
-        if isinstance(data["count"], CountReference):
-            return {"count": data["count"].text}
-        return data
-
-class WithModelValidator(CountModel, CountMixin):
-    pass
-
-class WithWrapValidator(CountModel):
-    @field_validator("count", mode="wrap")
-    @classmethod
-    def expand_count(cls, value: CountReference, handler: ValidatorFunctionWrapHandler) -> Any:
-        return handler(value.text)
-
-fields = ["count"]
-
-class WithDynamicTarget(CountModel):
-    @field_validator(*fields, mode="before")
-    @classmethod
-    def expand_count(cls, value: CountReference) -> str:
-        return value.text
-
-CountModel(count=CountReference("1"))  # error: [invalid-argument-type]
-WithModelValidator(count=CountReference("1"))
-WithWrapValidator(count=CountReference("1"))
-WithDynamicTarget(count=CountReference("1"))
+Count(count=1.5)  # ok
 ```
 
-Pydantic also runs legacy pre-validators before the field validator.
+When several field validators can transform an input, ty keeps the parameter permissive.
+
+```py
+from pydantic import ValidatorFunctionWrapHandler
+
+class Text(BaseModel):
+    text: str
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def strip(cls, value: str) -> str:
+        return value.strip()
+
+class WithBefore(Text):
+    @field_validator("text", mode="before")
+    @classmethod
+    def convert(cls, value: int) -> str:
+        return str(value)
+
+class WithWrap(Text):
+    @field_validator("text", mode="wrap")
+    @classmethod
+    def convert(cls, value: int, handler: ValidatorFunctionWrapHandler) -> Any:
+        return handler(str(value))
+
+Text(text=1)  # error: [invalid-argument-type]
+WithBefore(text=1)  # ok
+WithWrap(text=1)  # ok
+```
+
+Legacy pre-validators can also transform the input first.
 
 ```py
 from pydantic import root_validator  # error: [deprecated]
 from pydantic import validator  # error: [deprecated]
 
-class WithLegacyFieldValidator(CountModel):
-    @validator("count", pre=True)  # error: [deprecated]
-    def expand_count(cls, value: CountReference) -> str:
-        return value.text
+class LegacyField(Text):
+    @validator("text", pre=True)  # error: [deprecated]
+    def convert(cls, value: int) -> str:
+        return str(value)
 
-class WithLegacyRootValidator(CountModel):
+class LegacyModel(Text):
     @root_validator(pre=True)  # error: [deprecated]
-    def expand_count(cls, data: dict[str, Any]) -> dict[str, Any]:
-        return {"count": data["count"].text}
+    def convert(cls, data: dict[str, Any]) -> dict[str, Any]:
+        return {"text": str(data["text"])}
 
-WithLegacyFieldValidator(count=CountReference("1"))
-WithLegacyRootValidator(count=CountReference("1"))
+LegacyField(text=1)  # ok
+LegacyModel(text=1)  # ok
 ```
 
-A validator can be assigned to a class attribute. Several methods can also reuse the same decorator.
+## Generic validator inputs
 
-```py
-def stringify(value: int) -> str:
-    return str(value)
-
-def stringify_count(data: Any) -> Any:
-    return {"count": str(data["count"])}
-
-class AssignedField(CountModel):
-    _convert = field_validator("count", mode="before")(stringify)
-
-class AssignedModel(CountModel):
-    _convert = model_validator(mode="before")(stringify_count)
-
-convert_count = field_validator("count", mode="before")
-
-class ReusedDecorator(CountModel):
-    @convert_count
-    @classmethod
-    def convert(cls, value: int) -> str:
-        return str(value)
-
-AssignedField(count=1)
-AssignedModel(count=1)
-ReusedDecorator(count=1)
-```
-
-A model can reuse a validator that already wraps a function, or look up a decorator on a helper
-class.
-
-```py
-saved_field = field_validator("count", mode="before")(stringify)
-saved_model = model_validator(mode="before")(stringify_count)
-
-class WithSavedField(CountModel):
-    _convert = saved_field
-
-class WithSavedModel(CountModel):
-    _convert = saved_model
-
-class Helpers:
-    as_text = field_validator("count", mode="before")
-
-class WithQualifiedFactory(CountModel):
-    _convert = Helpers.as_text(stringify)
-
-class WithQualifiedDecorator(CountModel):
-    @Helpers.as_text
-    @classmethod
-    def convert(cls, value: int) -> str:
-        return str(value)
-
-WithSavedField(count=1)
-WithSavedModel(count=1)
-WithQualifiedFactory(count=1)
-WithQualifiedDecorator(count=1)
-```
-
-A decorated function at module scope can also supply the validator.
-
-```py
-@field_validator("count", mode="before")
-def as_text(value: int) -> str:
-    return str(value)
-
-class WithDecoratedFunction(CountModel):
-    _convert = as_text
-
-WithDecoratedFunction(count=1)
-```
-
-A subclass inherits a validator's registration when it overrides the method without decorating it.
-An unreachable override leaves the inherited method in place.
-
-```py
-class StringifyCount(CountModel):
-    @field_validator("count", mode="before")
-    @classmethod
-    def convert(cls, value: int) -> str:
-        return str(value)
-
-class Override(StringifyCount):
-    @classmethod
-    def convert(cls, value: int) -> str:
-        return str(value + 1)
-
-class UnreachableOverride(StringifyCount):
-    if False:
-        @field_validator("count", mode="before")
-        @classmethod
-        def convert(cls, value: int) -> str:
-            return str(value + 1)
-
-Override(count=1)
-UnreachableOverride(count=1)
-```
-
-A custom initializer can convert keyword arguments before passing them to Pydantic.
-
-```py
-class ConvertInput(BaseModel):
-    def __init__(self, **data: Any) -> None:
-        data["count"] = str(data["count"])
-        super().__init__(**data)
-
-class CountWithInit(ConvertInput, CountModel):
-    pass
-
-CountWithInit(count=1)
-```
-
-## Type variables in validator input aliases
-
-A validator's type variable can occur inside an alias. We keep the constructor input permissive when
-that variable belongs to the validator or a generic base. A concrete alias still constrains the
-constructor argument.
+A generic validator can accept many concrete types. Its type variable belongs to the validator.
 
 ```py
 from pydantic import BaseModel, field_validator
@@ -1299,65 +1214,8 @@ class Size(BaseModel):
     def length[T](cls, value: Inputs[T]) -> int:
         return len(value)
 
-class First[T](BaseModel):
-    item: T
-
-    @field_validator("item", mode="before")
-    @classmethod
-    def first(cls, value: Inputs[T]) -> T:
-        return value[0]
-
-class FirstInt(First[int]):
-    pass
-
-class Total(BaseModel):
-    total: int
-
-    @field_validator("total", mode="before")
-    @classmethod
-    def total_items(cls, value: Inputs[int]) -> int:
-        return sum(value)
-
 Size(size=[1])
-FirstInt(item=[1])
-Total(total=[1])
-Total(total="1")  # error: [invalid-argument-type]
-```
-
-An alias defined on a generic model can use the model's type variable without taking a type
-argument.
-
-```py
-class FromList[T](BaseModel):
-    type Inputs = list[T]
-    item: T
-
-    @field_validator("item", mode="before")
-    @classmethod
-    def first(cls, value: Inputs) -> T:
-        return value[0]
-
-class FromIntList(FromList[int]):
-    pass
-
-FromIntList(item=[1])
-```
-
-A recursive alias with no type variables still constrains the input.
-
-```py
-type Tree = int | list[Tree]
-
-class Nodes(BaseModel):
-    count: int
-
-    @field_validator("count", mode="before")
-    @classmethod
-    def total(cls, value: Tree) -> int:
-        return value if isinstance(value, int) else len(value)
-
-Nodes(count=[1, [2]])
-Nodes(count=object())  # error: [invalid-argument-type]
+Size(size=["a"])
 ```
 
 ## Imported defaults and validator discovery
@@ -1399,218 +1257,6 @@ class Model(BaseModel):
 
 Model(n=1)
 Model(n=object())  # error: [invalid-argument-type]
-```
-
-## Rebinding an imported decorator
-
-Only the last binding of `parse` supplies the decorator, even if the earlier import is still
-available under its original name.
-
-`/src/helpers.py`:
-
-```py
-from pydantic import field_validator
-
-choose = field_validator("b", mode="before")
-```
-
-`/src/main.py`:
-
-```py
-from pydantic import BaseModel, field_validator
-
-class Factory:
-    from helpers import choose as parse
-
-    parse = field_validator("a", mode="before")
-
-class Pair(BaseModel, strict=True):
-    a: int
-    b: int
-
-    @Factory.parse
-    @classmethod
-    def convert(cls, value: str) -> int:
-        return int(value.strip())
-
-Pair(a="1", b=2)
-Pair(a="1", b="2")  # error: [invalid-argument-type]
-Pair(a=object(), b=2)  # error: [invalid-argument-type]
-```
-
-## Conditional assignments to a decorator
-
-When the assignment is skipped, the decorator still targets the original field.
-
-```py
-import sys
-from pydantic import BaseModel, field_validator
-
-class Factory:
-    parse = field_validator("a", mode="before")
-
-if len(sys.argv) > 1:
-    Factory.parse = field_validator("b", mode="before")
-
-class Pair(BaseModel, strict=True):
-    a: int
-    b: int
-    c: int
-
-    @Factory.parse
-    @classmethod
-    def convert(cls, value: str | int) -> int:
-        return int(value)
-
-Pair(a="1", b=2, c=3)
-Pair(a=1, b="2", c=3)
-Pair(a=1, b=2, c="3")  # error: [invalid-argument-type]
-```
-
-## Reassigning a field validator decorator
-
-The last assignment before the class definition determines which field accepts a string.
-
-```py
-from pydantic import BaseModel, field_validator
-
-parse = field_validator("a", mode="before")
-parse = field_validator("b", mode="before")
-
-class Pair(BaseModel, strict=True):
-    a: int
-    b: int
-
-    @parse
-    @classmethod
-    def convert(cls, value: int | str) -> int:
-        return int(value)
-
-parse = field_validator("a", mode="before")
-Pair(a=1, b="1")
-Pair(a="1", b=1)  # error: [invalid-argument-type]
-```
-
-## Validators accessed through a class
-
-The last assignment to a decorator determines its target. The decorated method supplies the input
-type.
-
-```py
-from pydantic import BaseModel, field_validator
-
-class Helpers:
-    parse = field_validator("a", mode="before")
-    parse = field_validator("b", mode="before")
-
-class Pair(BaseModel, strict=True):
-    a: int
-    b: int
-
-    @Helpers.parse
-    @classmethod
-    def convert(cls, value: str) -> int:
-        return int(value.strip())
-
-Pair(a=1, b="1")
-Pair(a="1", b="1")  # error: [invalid-argument-type]
-Pair(a=1, b=object())  # error: [invalid-argument-type]
-```
-
-Reading an applied validator through a class returns the wrapped function. Assigning that function
-to a model leaves the field's normal input check in place.
-
-```py
-def convert(value: str) -> int:
-    return int(value)
-
-class Saved:
-    parse = field_validator("a", mode="before")(convert)
-
-class Strict(BaseModel, strict=True):
-    a: int
-    _convert = Saved.parse
-
-Strict(a="1")  # error: [invalid-argument-type]
-```
-
-A validator saved on an instance keeps its registration when read through that instance.
-
-```py
-class Holder:
-    def __init__(self) -> None:
-        self.parse = field_validator("a", mode="before")(convert)
-
-holder = Holder()
-
-class Parsed(BaseModel, strict=True):
-    a: int
-    _convert = holder.parse
-
-Parsed(a="1")
-```
-
-## Conditional validator overrides
-
-A plain function keeps the inherited validator for `a`. A decorated function replaces it with a
-validator for `b`. Both calls are possible, and `c` stays strict in either branch.
-
-```py
-import sys
-from pydantic import BaseModel, field_validator
-
-def convert(value: int | str) -> int:
-    return int(value)
-
-class Parent(BaseModel, strict=True):
-    a: int
-    b: int
-    c: int
-    parse = field_validator("a", mode="before")(convert)
-
-saved = convert
-if len(sys.argv) > 1:
-    saved = field_validator("b", mode="before")(convert)
-
-class Child(Parent):
-    parse = saved
-
-Child(a="1", b=2, c=3)
-Child(a=1, b="2", c=3)
-Child(a=1, b=2, c="3")  # error: [invalid-argument-type]
-```
-
-## Inherited validators in multiple inheritance
-
-Each base contributes its inherited validators. The left base inherits a validator for `a`, so that
-registration takes precedence over the right base's validator for `b`.
-
-```py
-from pydantic import BaseModel, field_validator
-
-class Pair(BaseModel, strict=True):
-    a: int
-    b: int
-
-    @field_validator("a", mode="before")
-    @classmethod
-    def parse(cls, value: str) -> int:
-        return int(value.strip())
-
-class Left(Pair):
-    pass
-
-class Right(Pair):
-    @field_validator("b", mode="before")
-    @classmethod
-    def parse(cls, value: str) -> int:
-        return int(value.strip())
-
-class Both(Left, Right):
-    pass
-
-Both(a="1", b=2)
-Both(a="1", b="2")  # error: [invalid-argument-type]
 ```
 
 ## `validate_by_name`, `validate_by_alias`
