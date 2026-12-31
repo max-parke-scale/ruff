@@ -291,6 +291,8 @@ pub enum KnownModule {
     FactoryBase,
     #[strum(serialize = "pydantic.config")]
     PydanticConfig,
+    #[strum(serialize = "pydantic.deprecated.class_validators")]
+    PydanticDeprecatedClassValidators,
     #[strum(serialize = "pydantic.fields")]
     PydanticFields,
     #[strum(serialize = "pydantic.functional_validators")]
@@ -368,6 +370,7 @@ impl KnownModule {
             Self::DjangoFormsModels => "django.forms.models",
             Self::FactoryBase => "factory.base",
             Self::PydanticConfig => "pydantic.config",
+            Self::PydanticDeprecatedClassValidators => "pydantic.deprecated.class_validators",
             Self::PydanticFields => "pydantic.fields",
             Self::PydanticFunctionalValidators => "pydantic.functional_validators",
             Self::PydanticMain => "pydantic.main",
@@ -414,6 +417,7 @@ impl KnownModule {
             | Self::DjangoFormsModels
             | Self::FactoryBase
             | Self::PydanticConfig
+            | Self::PydanticDeprecatedClassValidators
             | Self::PydanticFields
             | Self::PydanticFunctionalValidators
             | Self::PydanticMain

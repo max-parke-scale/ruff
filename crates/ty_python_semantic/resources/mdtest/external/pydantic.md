@@ -554,8 +554,8 @@ Parent(child={"value": 1}, children=[Stranger(value=2)])  # error: [invalid-argu
 Parent(child={"value": 1}, children=[2])  # error: [invalid-argument-type]
 ```
 
-"before" and "plain" field validators can accept input of a different type, so for now, we widen the
-input types of affected fields to `Any`:
+"before" and "plain" field validators can accept input of a different type. We use `Any` when the
+value parameter is annotated as `object`:
 
 ```py
 from pydantic import field_validator
@@ -1043,6 +1043,220 @@ class LaxFieldInStrictModel(BaseModel):
 LaxFieldInStrictModel(strict_int=1, lax_int=1)
 LaxFieldInStrictModel(strict_int=1, lax_int="1")
 LaxFieldInStrictModel(strict_int="1", lax_int=1)  # error: [invalid-argument-type]
+```
+
+## Explicit Python input annotations on field validators
+
+A field validator's Python parameter annotation can describe input that the JSON Schema cannot
+represent. The validated attribute still has the model field's type.
+
+```py
+from pydantic import BaseModel, field_validator
+
+class Column(BaseModel):
+    name: str
+
+class ColumnReference:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+class Query(BaseModel):
+    column: Column
+
+    @field_validator("column", mode="before", json_schema_input_type=str)
+    @classmethod
+    def expand_column(cls, value: str | Column | ColumnReference) -> Column:
+        if isinstance(value, Column):
+            return value
+        return Column(name=value if isinstance(value, str) else value.name)
+
+query = Query(column="title")
+Query(column=Column(name="title"))
+Query(column=ColumnReference("title"))
+Query(column=object())  # error: [invalid-argument-type]
+reveal_type(query.column)  # revealed: Column
+```
+
+A plain validator can accept a different type even when strict mode is enabled. An alias changes the
+keyword used at the call site.
+
+```py
+from pydantic import Field
+
+class Record(BaseModel, strict=True):
+    count: int = Field(alias="size")
+
+    @field_validator("count", mode="plain")
+    @classmethod
+    def parse_count(cls, value: str) -> int:
+        return int(value.strip())
+
+Record(size="42")
+Record(size=42)  # error: [invalid-argument-type]
+```
+
+## Inherited field validators
+
+A shared base can declare a validator for a field its subclasses define. The validator sees the
+input before Pydantic can parse a numeric string as an integer.
+
+```py
+from pydantic import BaseModel, field_validator
+
+class Shared(BaseModel):
+    @field_validator("count", mode="before", check_fields=False)
+    @classmethod
+    def increment(cls, value: int) -> int:
+        return value + 1
+
+class Count(Shared):
+    count: int
+
+class Child(Count):
+    pass
+
+Child(count=1)
+Child(count="1")  # error: [invalid-argument-type]
+```
+
+## Field validators that run after other input transformations
+
+A shared base can transform the entire input before a field validator runs.
+
+```py
+from typing import Any
+
+from pydantic import BaseModel, field_validator, model_validator
+
+class Shared(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_count(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("count"), float):
+            data["count"] = int(data["count"])
+        return data
+
+class Count(Shared):
+    count: int
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def increment(cls, value: int) -> int:
+        return value + 1
+
+Count(count=1.5)  # ok
+```
+
+When several field validators can transform an input, ty keeps the parameter permissive.
+
+```py
+from pydantic import ValidatorFunctionWrapHandler
+
+class Text(BaseModel):
+    text: str
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def strip(cls, value: str) -> str:
+        return value.strip()
+
+class WithBefore(Text):
+    @field_validator("text", mode="before")
+    @classmethod
+    def convert(cls, value: int) -> str:
+        return str(value)
+
+class WithWrap(Text):
+    @field_validator("text", mode="wrap")
+    @classmethod
+    def convert(cls, value: int, handler: ValidatorFunctionWrapHandler) -> Any:
+        return handler(str(value))
+
+Text(text=1)  # error: [invalid-argument-type]
+WithBefore(text=1)  # ok
+WithWrap(text=1)  # ok
+```
+
+Legacy pre-validators can also transform the input first.
+
+```py
+from pydantic import root_validator  # error: [deprecated]
+from pydantic import validator  # error: [deprecated]
+
+class LegacyField(Text):
+    @validator("text", pre=True)  # error: [deprecated]
+    def convert(cls, value: int) -> str:
+        return str(value)
+
+class LegacyModel(Text):
+    @root_validator(pre=True)  # error: [deprecated]
+    def convert(cls, data: dict[str, Any]) -> dict[str, Any]:
+        return {"text": str(data["text"])}
+
+LegacyField(text=1)  # ok
+LegacyModel(text=1)  # ok
+```
+
+## Generic validator inputs
+
+A generic validator can accept many concrete types. Its type variable belongs to the validator.
+
+```py
+from pydantic import BaseModel, field_validator
+
+type Inputs[T] = list[T]
+
+class Size(BaseModel):
+    size: int
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def length[T](cls, value: Inputs[T]) -> int:
+        return len(value)
+
+Size(size=[1])
+Size(size=["a"])
+```
+
+## Imported defaults and validator discovery
+
+A module-level call can need the constructor while ty is still checking the module that supplies a
+field default. Both imports resolve, even though the call comes before the assignment to `LIMIT`.
+
+`/src/models.py`:
+
+```py
+from pydantic import BaseModel
+from consts import LIMIT
+
+class M(BaseModel):
+    n: int = LIMIT
+```
+
+`/src/consts.py`:
+
+```py
+from models import M
+
+M(n=1)
+LIMIT = 10
+```
+
+## Missing imports in a model body
+
+```py
+from pydantic import BaseModel
+from nowhere import LIMIT  # error: [import-not-found]
+
+class Model(BaseModel):
+    n: int = LIMIT
+    _limit = LIMIT
+
+    @LIMIT  # error: [dynamic-function-decorator-return]
+    def method(self) -> None: ...
+
+Model(n=1)
+Model(n=object())  # error: [invalid-argument-type]
 ```
 
 ## `validate_by_name`, `validate_by_alias`
